@@ -1,7 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller 打包配置：产出 dist/PDFEditor/ 目录（含主程序）。"""
 
+import importlib.util
+
 from PyInstaller.utils.hooks import collect_all
+
+# 关键依赖缺失必须直接中断构建，绝不能静默产出「能启动但窗口/转换报错」的残废包
+_REQUIRED = ("pymupdf", "PIL", "docx", "reportlab", "webview", "pythonnet", "clr_loader")
+_MISSING = [m for m in _REQUIRED if importlib.util.find_spec(m) is None]
+if _MISSING:
+    raise RuntimeError("打包环境缺少必需依赖：" + ", ".join(_MISSING))
 
 datas = [
     ("static", "static"),
@@ -13,7 +21,8 @@ hiddenimports = []
 # pywebview / pythonnet 需要连同其原生组件一起收集，否则运行时报找不到 CLR
 # 转换全部内置：PDF→Word 用 pymupdf，Word→PDF 用 python-docx + reportlab，
 # 都不需要 Word / WPS / LibreOffice，也不需要 pdf2docx / cv2
-for pkg in ("webview", "pythonnet", "clr_loader", "reportlab", "docx"):
+# PIL 用于马赛克的块平均 + 块对齐遮罩合成（主路径）；缺失时退回纯 Python 兜底
+for pkg in ("webview", "pythonnet", "clr_loader", "reportlab", "docx", "PIL"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
@@ -26,6 +35,7 @@ hiddenimports += [
     "word_to_pdf", "pdf_to_word", "converter",
     "reportlab.pdfbase._fontdata_enc_winansi",
     "reportlab.graphics.barcode",
+    "PIL.Image", "PIL.ImageDraw",
 ]
 
 # PyMuPDF 2.x 的 wheel 里带了一整套 AI 版面分析模型（layout/ 目录，约 50MB：

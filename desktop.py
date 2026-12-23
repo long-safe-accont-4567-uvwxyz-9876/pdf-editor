@@ -52,6 +52,13 @@ def open_window(url: str, width: int = 1440, height: int = 920) -> str:
         return "pywebview"
     except Exception:
         _WINDOW = None
+        # 把失败原因写进 app.log，避免静默退回浏览器后无从排查
+        try:
+            import traceback
+            print("[desktop] pywebview 独立窗口创建失败，退回 --app 模式：")
+            traceback.print_exc()
+        except Exception:
+            pass
 
     exe = _find_browser()
     if exe:

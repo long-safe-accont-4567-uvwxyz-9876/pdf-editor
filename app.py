@@ -215,6 +215,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ops": [o for o in doc.ops if o.get("page") == n],
                 "images": doc.images(n),
                 "freeTexts": doc.free_texts(n),
+                "mosaicSpans": doc.mosaic_spans(n),
                 "width": doc.page_size(n)[0],
                 "height": doc.page_size(n)[1],
             })
@@ -233,8 +234,8 @@ class Handler(BaseHTTPRequestHandler):
                 "pageCount": doc.page_count,
                 "pages": [doc.page_size(i) for i in range(doc.page_count)],
                 "opCount": len(doc.ops),
-                "canUndo": len(doc.ops) > 0,
-                "canRedo": len(doc.redo_stack) > 0,
+                "canUndo": doc.can_undo,
+                "canRedo": doc.can_redo,
             })
 
         return self._err("未知接口", 404)

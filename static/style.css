@@ -296,7 +296,7 @@ button, input, select { font-family: inherit; }
 }
 .page.mosaic-mode .spanLayer,
 .page.mosaic-mode .objectLayer { pointer-events: none; }
-/* 马赛克笔刷轮廓，跟着光标走，能看清笔刷多大 */
+/* 笔刷轮廓，跟着光标走，能看清笔刷多大 */
 #brushRing {
   position: absolute;
   z-index: 16;
@@ -306,6 +306,15 @@ button, input, select { font-family: inherit; }
   box-shadow: 0 0 0 1px rgba(255, 255, 255, .95), inset 0 0 0 1px rgba(255, 255, 255, .65);
   transform: translate(-50%, -50%);
 }
+/* 矩形选区框 */
+#mosaicRect {
+  position: absolute;
+  z-index: 16;
+  pointer-events: none;
+  border: 1.5px dashed var(--brand);
+  background: rgba(43, 108, 246, .12);
+  box-sizing: border-box;
+}
 
 #btnMosaic.active {
   background: var(--brand-soft);
@@ -313,39 +322,91 @@ button, input, select { font-family: inherit; }
   color: var(--brand);
 }
 
-/* 马赛克模式的常驻操作提示 */
-#mosaicHint {
+/* 马赛克工具条：固定在视口底部，不遮挡页面内容 */
+#mosaicBar {
   position: fixed;
   left: 50%;
-  bottom: 30px;
+  bottom: 24px;
   transform: translateX(-50%);
   z-index: 400;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 18px;
-  border-radius: 999px;
-  background: rgba(22, 28, 36, .92);
+  gap: 12px;
+  padding: 8px 16px;
+  border-radius: 12px;
+  background: rgba(22, 28, 36, .93);
   color: #fff;
-  font-size: 13px;
-  box-shadow: 0 8px 26px rgba(16, 24, 40, .26);
-  pointer-events: none;
+  font-size: 12.5px;
+  box-shadow: 0 10px 30px rgba(16, 24, 40, .32);
   white-space: nowrap;
   animation: hintIn .18s ease-out;
+  backdrop-filter: blur(6px);
 }
-#mosaicHint b { font-weight: 600; letter-spacing: .3px; }
-#mosaicHint i {
-  width: 1px;
-  height: 12px;
-  background: rgba(255, 255, 255, .28);
+#mosaicBar[hidden] { display: none; }
+.mb-seg {
+  display: flex;
+  border: 1px solid rgba(255, 255, 255, .22);
+  border-radius: 7px;
+  overflow: hidden;
 }
-#mosaicHint kbd {
+.mb-seg button {
+  border: 0;
+  background: transparent;
+  color: rgba(255, 255, 255, .78);
+  font-size: 12px;
+  padding: 4px 11px;
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+.mb-seg button + button { border-left: 1px solid rgba(255, 255, 255, .18); }
+.mb-seg button:hover { background: rgba(255, 255, 255, .1); }
+.mb-seg button.on { background: var(--brand); color: #fff; font-weight: 600; }
+.mb-sep { width: 1px; height: 18px; background: rgba(255, 255, 255, .2); }
+.mb-ctl {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: rgba(255, 255, 255, .82);
+  font-size: 12px;
+  user-select: none;
+}
+.mb-ctl input[type="range"] {
+  width: 92px;
+  height: 4px;
+  margin: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, .26);
+  outline: none;
+  cursor: pointer;
+}
+.mb-ctl input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #fff;
+  border: 2px solid var(--brand);
+  cursor: pointer;
+}
+.mb-ctl output {
+  min-width: 22px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: #fff;
+  font-weight: 600;
+}
+.mb-tip { color: rgba(255, 255, 255, .55); font-size: 11.5px; }
+.mb-tip kbd {
   padding: 1px 5px;
   border-radius: 4px;
   background: rgba(255, 255, 255, .16);
   font: inherit;
-  font-size: 12px;
+  font-size: 11px;
 }
+#mosaicBar[data-tool="rect"] .mb-tip { display: none; }
 @keyframes hintIn {
   from { opacity: 0; transform: translate(-50%, 8px); }
   to { opacity: 1; transform: translate(-50%, 0); }

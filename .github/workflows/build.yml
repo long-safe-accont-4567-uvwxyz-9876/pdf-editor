@@ -27,7 +27,9 @@ jobs:
           python -m pip install --upgrade pip
           # 转换全部内置，不需要 Word / WPS / LibreOffice：
           #   PDF→Word 用 pymupdf；Word→PDF 用 python-docx 读 + reportlab 排版
-          pip install pymupdf pywebview pyinstaller python-docx reportlab
+          # pywebview 在 Windows 上依赖 pythonnet + clr_loader 才能创建独立窗口
+          # （WebView2 控件寄宿在 WinForms 里）；缺了会静默退回浏览器并丢失原生对话框
+          pip install pymupdf "pywebview[winforms]" pythonnet clr_loader pyinstaller python-docx reportlab pillow
 
       - name: 打包主程序
         run: pyinstaller --noconfirm PDFEditor.spec

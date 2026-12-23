@@ -273,15 +273,25 @@ async function renderPage() {
   if (!state.docId) return;
   const n = state.cur;
   state.dpi = pickDpi();
+  // 切页 / 重渲染时清掉尚未提交的马赛克涂抹数据，否则会把上一页的轨迹画到新页面上
+  if (typeof mosaic !== 'undefined' && mosaic) {
+    mosaic.pts = [];
+    mosaic.rect = null;
+    mosaic.drawing = false;
+    const mr = document.getElementById('mosaicRect');
+    if (mr) mr.hidden = true;
+  }
 
   const info = await apiGet(`/api/spans?doc=${state.docId}&n=${n}`);
 
-  // 已删除 / 已被遮盖的块不再参与交互，否则双击热区会把原文又带回来
+  // 已删除 / 已被遮盖 / 已被马赛克盖住的块都不再参与交互，
+  // 否则双击热区会把原文又改回来（马赛克的隐私保护就失效了）
   const gone = new Set(
     (info.ops || [])
       .filter((o) => (o.type === 'delete' || o.type === 'redact') && o.spanId)
       .map((o) => o.spanId),
   );
+  (info.mosaicSpans || []).forEach((id) => gone.add(id));
   state.items = (info.spans || [])
     .filter((s) => !gone.has(s.id))
     .map((s) => ({ ...s, kind: 'span' }));
@@ -827,9 +837,14 @@ function cancelEdit() {
 async function commitEdit() {
   const ed = state.editing;
   if (!ed) return;
-  const text = ed.ta.value;
+  // 编辑过程中选中项可能被侧栏/查找切换，这里用编辑开始时绑定的 item，不能依赖 state.selected
   const it = ed.item;
-  if (text === ed.original) { cancelEdit(); return; }
+  const text = ed.ta.value;
+  // 用「已提交的文字」对比：拖动/换行/切字体后原文已被 op 替换，再比对打开时的 original
+  // 会误判为「没有改动」而丢弃用户的输入
+  const cur = state.opMap.get(it.id);
+  const applied = (cur && cur.text !== undefined) ? cur.text : (it.text || '');
+  if (text === applied) { cancelEdit(); return; }
   state.editing = null;
   ed.ta.remove();
   if (ed.spanEl) ed.spanEl.classList.remove('editing');
@@ -884,6 +899,8 @@ function buildOp(it, patch) {
     font: patch.font !== undefined ? patch.font : it.font,
     lineHeight: lh,
     offset: off,
+    // 竖排 / 旋转文字保持原书写方向，改字后不会突然横过来
+    dir: (op && op.dir) || it.dir || [1, 0],
   };
 }
 
@@ -918,7 +935,10 @@ $('textContent').addEventListener('blur', () => {
 
 $('selFont').addEventListener('change', (e) => {
   const it = findItem(state.selected);
-  if (it) applyItemOp(it, { fontLabel: e.target.value, font: e.target.value });
+  if (!it) return;
+  // 选择的是展示名（如「微软雅黑」），原文档里存的可能是内部名；统一用展示名，
+  // 后端 resolve_font 会按关键词重新解析到对应字体文件
+  applyItemOp(it, { font: e.target.value, fontLabel: e.target.value });
 });
 $('inpSize').addEventListener('change', (e) => {
   const v = parseFloat(e.target.value);
@@ -1132,7 +1152,8 @@ $('fileImage').addEventListener('change', async (e) => {
     setBusy(true);
     await apiPost('/api/edit', {
       doc: state.docId,
-      op: { type: 'image', page: state.cur, rect, data, keepRatio: true },
+      // keepRatio 已不再影响后端：导出严格贴合 rect，避免图案在选框内缩小错位
+      op: { type: 'image', page: state.cur, rect, data },
     });
     await renderPage();
     refreshHistory();
@@ -1297,7 +1318,7 @@ $('pageMenu').addEventListener('click', async (e) => {
 
   if (act === 'delete') {
     if (state.pageCount <= 1) { toast('至少保留一页', true); return; }
-    if (!confirm(`删除第 ${state.cur + 1} 页？删除后此操作不可撤销。`)) return;
+    if (!confirm(`删除第 ${state.cur + 1} 页？（可用 Ctrl+Z 撤销）`)) return;
   }
 
   try {
@@ -1518,11 +1539,13 @@ window.addEventListener('resize', () => {
 const mosaic = {
   on: false,
   drawing: false,
-  pts: [],         // 屏幕坐标轨迹
+  mode: 'brush',   // brush | rect
+  pts: [],         // 屏幕坐标轨迹（笔刷）
+  rect: null,      // 矩形选区 {x0,y0,x1,y1}（屏幕像素）
   sizePx: 46,      // 笔刷直径（屏幕像素）
-  blockPt: 5.0,    // 马赛克块大小（PDF 点）
-  tmp: document.createElement('canvas'),
-  mask: document.createElement('canvas'),
+  blockPt: 8,      // 马赛克块大小（PDF 点）
+  preview: document.createElement('canvas'), // 预览画布（按页面真实像素块渲染）
+  previewCtx: null,
 };
 
 /** 屏幕像素 → PDF 点 的比例，用页面图像的实际显示宽度换算 */
@@ -1546,11 +1569,18 @@ function sizeMosaicCanvas() {
   const ctx = cv.getContext('2d');
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.imageSmoothingEnabled = false;
+  mosaic.preview.width = Math.round(w * dpr);
+  mosaic.preview.height = Math.round(h * dpr);
+  mosaic.previewCtx = mosaic.preview.getContext('2d');
+  mosaic.previewCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  mosaic.previewCtx.imageSmoothingEnabled = false;
 }
 
 /**
- * 整块重绘：把整条轨迹的包围盒一次性做成马赛克，再用轨迹圆做遮罩。
- * 逐点各自采样会导致色块互相覆盖、看起来斑驳。
+ * 用与导出同一套算法画预览：
+ *  - 整页按统一像素网格量化，1 块 = blockPt 个 PDF 点，块内取平均、块间锐利；
+ *  - 块网格锚定页面原点（0,0），与后端 _mosaic_render 一致；
+ *  - 笔刷/矩形只决定「哪些块被打码」，边界沿块走。
  */
 function redrawMosaic() {
   const cv = $('mosaicCanvas');
@@ -1565,55 +1595,128 @@ function redrawMosaic() {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, cv.width, cv.height);
   ctx.restore();
-  if (!pts.length || !img.naturalWidth) return;
+  if (!img.naturalWidth) return;
 
-  const r = mosaic.sizePx / 2;
-  let x0 = W, y0 = H, x1 = 0, y1 = 0;
-  for (const p of pts) {
-    if (p.x < x0) x0 = p.x;
-    if (p.x > x1) x1 = p.x;
-    if (p.y < y0) y0 = p.y;
-    if (p.y > y1) y1 = p.y;
+  const hasBrush = mosaic.mode === 'brush' && pts.length > 0;
+  const hasRect = mosaic.mode === 'rect' && mosaic.rect;
+  if (!hasBrush && !hasRect) return;
+
+  const s = mosaicScale();                            // 屏幕 px / pt
+  const blockCss = Math.max(2, mosaic.blockPt * s);   // 一个马赛克块的 CSS px
+  // 用 ceil：每块严格等于 blockCss（右侧/底部允许被页面边界裁掉半块），
+  // 与后端「块网格锚定页面原点」一致，预览和导出不会越到后面越错位
+  const nx = Math.max(1, Math.ceil(W / blockCss));
+  const ny = Math.max(1, Math.ceil(H / blockCss));
+
+  // 1) 整页块平均：缩到块分辨率（浏览器高质量下采样≈面积平均）
+  const small = document.createElement('canvas');
+  small.width = nx;
+  small.height = ny;
+  const sc = small.getContext('2d');
+  sc.imageSmoothingEnabled = true;
+  sc.imageSmoothingQuality = 'high';
+  sc.drawImage(img, 0, 0, img.naturalWidth, img.naturalHeight, 0, 0, nx, ny);
+
+  // 2) 计算涉及的块范围（只重绘这些块）
+  let bx0 = nx, by0 = ny, bx1 = -1, by1 = -1;
+  if (hasRect) {
+    const r = mosaic.rect;
+    bx0 = Math.floor(Math.min(r.x0, r.x1) / blockCss);
+    by0 = Math.floor(Math.min(r.y0, r.y1) / blockCss);
+    bx1 = Math.ceil(Math.max(r.x0, r.x1) / blockCss);
+    by1 = Math.ceil(Math.max(r.y0, r.y1) / blockCss);
   }
-  x0 = Math.max(0, x0 - r);
-  y0 = Math.max(0, y0 - r);
-  x1 = Math.min(W, x1 + r);
-  y1 = Math.min(H, y1 + r);
-  const w = x1 - x0;
-  const h = y1 - y0;
-  if (w < 2 || h < 2) return;
-
-  const k = img.naturalWidth / W;
-  // 与最终效果保持同一块尺寸，做到所见即所得
-  const blockPx = Math.max(2, mosaic.blockPt * mosaicScale());
-  const bw = Math.max(2, Math.round(w / blockPx));
-  const bh = Math.max(2, Math.round(h / blockPx));
-  const t = mosaic.tmp;
-  t.width = bw;
-  t.height = bh;
-  const tc = t.getContext('2d');
-  tc.imageSmoothingEnabled = true;
-  tc.drawImage(img, x0 * k, y0 * k, w * k, h * k, 0, 0, bw, bh);
-
-  ctx.imageSmoothingEnabled = false;
-  ctx.drawImage(t, 0, 0, bw, bh, x0, y0, w, h);
-
-  const m = mosaic.mask;
-  if (m.width !== Math.round(W) || m.height !== Math.round(H)) {
-    m.width = Math.round(W);
-    m.height = Math.round(H);
+  if (hasBrush) {
+    const rad = mosaic.sizePx / 2;
+    for (const p of pts) {
+      bx0 = Math.min(bx0, Math.floor((p.x - rad) / blockCss));
+      by0 = Math.min(by0, Math.floor((p.y - rad) / blockCss));
+      bx1 = Math.max(bx1, Math.ceil((p.x + rad) / blockCss));
+      by1 = Math.max(by1, Math.ceil((p.y + rad) / blockCss));
+    }
   }
-  const mc = m.getContext('2d');
-  mc.clearRect(0, 0, m.width, m.height);
+  bx0 = Math.max(0, bx0); by0 = Math.max(0, by0);
+  bx1 = Math.min(nx, bx1); by1 = Math.min(ny, by1);
+  if (bx1 <= bx0 || by1 <= by0) return;
+
+  // 3) 块分辨率遮罩：块中心被覆盖才打码 → 边界沿块走
+  const mask = document.createElement('canvas');
+  mask.width = nx;
+  mask.height = ny;
+  const mc = mask.getContext('2d');
   mc.fillStyle = '#fff';
-  for (const p of pts) {
-    mc.beginPath();
-    mc.arc(p.x, p.y, r, 0, Math.PI * 2);
-    mc.fill();
+  if (hasRect) {
+    const x0 = Math.min(mosaic.rect.x0, mosaic.rect.x1);
+    const y0 = Math.min(mosaic.rect.y0, mosaic.rect.y1);
+    const x1 = Math.max(mosaic.rect.x0, mosaic.rect.x1);
+    const y1 = Math.max(mosaic.rect.y0, mosaic.rect.y1);
+    // 与后端一致：矩形选区向外对齐到整块（覆盖到的块全部打码，边界整齐）
+    const gx0 = Math.floor(x0 / blockCss);
+    const gy0 = Math.floor(y0 / blockCss);
+    const gx1 = Math.ceil(x1 / blockCss) - 1;
+    const gy1 = Math.ceil(y1 / blockCss) - 1;
+    for (let by = gy0; by <= gy1; by++) {
+      for (let bx = gx0; bx <= gx1; bx++) {
+        if (bx >= 0 && by >= 0 && bx < nx && by < ny) mc.fillRect(bx, by, 1, 1);
+      }
+    }
+  } else {
+    // 笔刷：与后端同一判据——块内被圆覆盖过半（4×4 采样 ≥8/16）才打码
+    const rBlk = mosaic.sizePx / 2 / blockCss;
+    for (const p of pts) {
+      const cx = p.x / blockCss, cy = p.y / blockCss;
+      const bx0i = Math.max(0, Math.floor(cx - rBlk));
+      const bx1i = Math.min(nx - 1, Math.ceil(cx + rBlk));
+      const by0i = Math.max(0, Math.floor(cy - rBlk));
+      const by1i = Math.min(ny - 1, Math.ceil(cy + rBlk));
+      for (let by = by0i; by <= by1i; by++) {
+        for (let bx = bx0i; bx <= bx1i; bx++) {
+          let hit = 0;
+          for (let sy = 0; sy < 4; sy++) {
+            for (let sx = 0; sx < 4; sx++) {
+              const dx = bx + (sx + 0.5) / 4 - cx;
+              const dy = by + (sy + 0.5) / 4 - cy;
+              if (dx * dx + dy * dy <= rBlk * rBlk) hit++;
+            }
+          }
+          if (hit >= 8) mc.fillRect(bx, by, 1, 1);
+        }
+      }
+    }
   }
-  ctx.globalCompositeOperation = 'destination-in';
-  ctx.drawImage(m, 0, 0, m.width, m.height, 0, 0, W, H);
-  ctx.globalCompositeOperation = 'source-over';
+
+  // 4) 把块平均结果放大铺到预览画布，再用遮罩裁剪
+  const tmp = mosaic.preview;
+  const tctx = mosaic.previewCtx;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  tctx.save();
+  tctx.setTransform(1, 0, 0, 1, 0, 0);
+  tctx.clearRect(0, 0, tmp.width, tmp.height);
+  tctx.restore();
+  tctx.imageSmoothingEnabled = false;
+  tctx.drawImage(small, bx0, by0, bx1 - bx0, by1 - by0,
+    bx0 * blockCss, by0 * blockCss, (bx1 - bx0) * blockCss, (by1 - by0) * blockCss);
+
+  const scaledMask = document.createElement('canvas');
+  scaledMask.width = tmp.width;
+  scaledMask.height = tmp.height;
+  const smc = scaledMask.getContext('2d');
+  smc.imageSmoothingEnabled = false;
+  smc.setTransform(dpr, 0, 0, dpr, 0, 0);
+  smc.drawImage(mask, 0, 0, nx, ny, 0, 0, nx * blockCss, ny * blockCss);
+
+  tctx.save();
+  tctx.setTransform(1, 0, 0, 1, 0, 0);
+  tctx.globalCompositeOperation = 'destination-in';
+  tctx.drawImage(scaledMask, 0, 0);
+  tctx.globalCompositeOperation = 'source-over';
+  tctx.restore();
+
+  // 5) 铺到显示画布
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(tmp, 0, 0);
+  ctx.restore();
 }
 
 function addMosaicPoint(clientX, clientY) {
@@ -1628,19 +1731,39 @@ function addMosaicPoint(clientX, clientY) {
   redrawMosaic();
 }
 
+function clearMosaicPreview() {
+  const cv = $('mosaicCanvas');
+  const ctx = cv.getContext('2d');
+  ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height); ctx.restore();
+}
+
 async function commitMosaic() {
-  const pts = mosaic.pts;
+  const pts = mosaic.pts.slice();
+  const rect = mosaic.rect ? { ...mosaic.rect } : null;
+  const mode = mosaic.mode;
   mosaic.pts = [];
-  if (!pts.length) return;
+  mosaic.rect = null;
+  $('mosaicRect').hidden = true;
   const s = mosaicScale();
-  const r = mosaic.sizePx / 2 / s;
-  const strokes = pts.map((p) => ({ x: p.x / s, y: p.y / s, r }));
+  let op = null;
+  if (mode === 'rect' && rect) {
+    const x0 = Math.min(rect.x0, rect.x1) / s;
+    const y0 = Math.min(rect.y0, rect.y1) / s;
+    const x1 = Math.max(rect.x0, rect.x1) / s;
+    const y1 = Math.max(rect.y0, rect.y1) / s;
+    if (x1 - x0 < 1 || y1 - y0 < 1) { clearMosaicPreview(); return; }
+    op = { type: 'mosaic', mode: 'rect', page: state.cur, rect: [x0, y0, x1, y1], block: mosaic.blockPt };
+  } else if (pts.length) {
+    const r = mosaic.sizePx / 2 / s;
+    const strokes = pts.map((p) => ({ x: p.x / s, y: p.y / s, r }));
+    op = { type: 'mosaic', mode: 'brush', page: state.cur, strokes, block: mosaic.blockPt };
+  }
+  if (!op) { clearMosaicPreview(); return; }
+  clearMosaicPreview();
   setBusy(true);
   try {
-    await apiPost('/api/edit', {
-      doc: state.docId,
-      op: { type: 'mosaic', page: state.cur, strokes, block: mosaic.blockPt },
-    });
+    await apiPost('/api/edit', { doc: state.docId, op });
     await renderPage();
     refreshHistory();
   } catch (e) {
@@ -1653,7 +1776,7 @@ async function commitMosaic() {
 
 function updateBrushRing(clientX, clientY) {
   const ring = $('brushRing');
-  if (!mosaic.on) return;
+  if (!mosaic.on || mosaic.mode !== 'brush') { ring.hidden = true; return; }
   const pg = $('page').getBoundingClientRect();
   const size = mosaic.sizePx;
   ring.style.width = size + 'px';
@@ -1663,27 +1786,92 @@ function updateBrushRing(clientX, clientY) {
   ring.hidden = false;
 }
 
+function updateMosaicRectBox(clientX, clientY) {
+  if (!mosaic.rect) return;
+  const cv = $('mosaicCanvas');
+  const box = cv.getBoundingClientRect();
+  const x1 = Math.max(0, Math.min(box.width, clientX - box.left));
+  const y1 = Math.max(0, Math.min(box.height, clientY - box.top));
+  mosaic.rect.x1 = x1;
+  mosaic.rect.y1 = y1;
+  const el = $('mosaicRect');
+  const x0 = Math.min(mosaic.rect.x0, x1);
+  const y0 = Math.min(mosaic.rect.y0, y1);
+  el.hidden = false;
+  el.style.left = x0 + 'px';
+  el.style.top = y0 + 'px';
+  el.style.width = Math.abs(x1 - mosaic.rect.x0) + 'px';
+  el.style.height = Math.abs(y1 - mosaic.rect.y0) + 'px';
+  redrawMosaic();
+}
+
 function setMosaicMode(on) {
   mosaic.on = !!on;
   $('btnMosaic').classList.toggle('active', mosaic.on);
   $('page').classList.toggle('mosaic-mode', mosaic.on);
   $('mosaicCanvas').hidden = !mosaic.on;
-  $('brushRing').hidden = !mosaic.on;
-  $('mosaicHint').hidden = !mosaic.on;
+  $('mosaicBar').hidden = !mosaic.on;
+  $('brushRing').hidden = !mosaic.on || mosaic.mode !== 'brush';
+  $('mosaicRect').hidden = true;
   if (mosaic.on) {
     if (state.editing) cancelEdit();
     selectSpan(null);
     sizeMosaicCanvas();
+    applyMosaicToolUI();
   } else {
     mosaic.pts = [];
+    mosaic.rect = null;
   }
+}
+
+function applyMosaicToolUI() {
+  document.querySelectorAll('#mbTool button').forEach((b) => {
+    b.classList.toggle('on', b.dataset.tool === mosaic.mode);
+  });
+  $('mosaicBar').dataset.tool = mosaic.mode;
+  $('mosaicCanvas').style.cursor = mosaic.mode === 'rect' ? 'cell' : 'crosshair';
+  $('brushRing').hidden = !mosaic.on || mosaic.mode !== 'brush';
+  $('mosaicRect').hidden = true;
+  if (mosaic.mode === 'brush') mosaic.rect = null;
+  else mosaic.pts = [];
+  clearMosaicPreview();
 }
 
 $('btnMosaic').addEventListener('click', () => setMosaicMode(!mosaic.on));
 
+$('mbTool').addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  mosaic.mode = b.dataset.tool === 'rect' ? 'rect' : 'brush';
+  applyMosaicToolUI();
+});
+
+$('mbSize').addEventListener('input', (e) => {
+  mosaic.sizePx = Number(e.target.value) || 46;
+  $('mbSizeVal').textContent = String(mosaic.sizePx);
+  if (mosaic.pts.length) redrawMosaic();
+  if (mosaic.on) updateBrushRing(e.clientX, e.clientY);
+});
+
+$('mbBlock').addEventListener('input', (e) => {
+  mosaic.blockPt = Number(e.target.value) || 8;
+  $('mbBlockVal').textContent = String(mosaic.blockPt);
+  redrawMosaic();
+});
+
 $('mosaicCanvas').addEventListener('mousedown', (e) => {
   if (!mosaic.on || e.button !== 0) return;
   e.preventDefault();
+  if (mosaic.mode === 'rect') {
+    const cv = $('mosaicCanvas');
+    const box = cv.getBoundingClientRect();
+    const x = Math.max(0, Math.min(box.width, e.clientX - box.left));
+    const y = Math.max(0, Math.min(box.height, e.clientY - box.top));
+    mosaic.rect = { x0: x, y0: y, x1: x, y1: y };
+    mosaic.drawing = true;
+    updateMosaicRectBox(e.clientX, e.clientY);
+    return;
+  }
   mosaic.drawing = true;
   mosaic.pts = [];
   addMosaicPoint(e.clientX, e.clientY);
@@ -1691,12 +1879,22 @@ $('mosaicCanvas').addEventListener('mousedown', (e) => {
 
 window.addEventListener('mousemove', (e) => {
   if (!mosaic.drawing) return;
+  if (mosaic.mode === 'rect') { updateMosaicRectBox(e.clientX, e.clientY); return; }
   addMosaicPoint(e.clientX, e.clientY);
 });
 
 window.addEventListener('mouseup', () => {
   if (!mosaic.drawing) return;
   mosaic.drawing = false;
+  if (mosaic.mode === 'rect') {
+    const r = mosaic.rect;
+    if (!r || Math.abs(r.x1 - r.x0) < 4 || Math.abs(r.y1 - r.y0) < 4) {
+      mosaic.rect = null;
+      $('mosaicRect').hidden = true;
+      clearMosaicPreview();
+      return;
+    }
+  }
   commitMosaic();
 });
 
@@ -1711,11 +1909,19 @@ $('mosaicCanvas').addEventListener('mouseleave', () => {
 $('mosaicCanvas').addEventListener('wheel', (e) => {
   if (!mosaic.on) return;
   e.preventDefault();
-  mosaic.sizePx = Math.max(14, Math.min(220, mosaic.sizePx + (e.deltaY < 0 ? 8 : -8)));
-  redrawMosaic();
-  updateBrushRing(e.clientX, e.clientY);
+  if (mosaic.mode === 'brush') {
+    mosaic.sizePx = Math.max(12, Math.min(240, mosaic.sizePx + (e.deltaY < 0 ? 8 : -8)));
+    $('mbSize').value = mosaic.sizePx;
+    $('mbSizeVal').textContent = String(mosaic.sizePx);
+    if (mosaic.pts.length) redrawMosaic();
+    updateBrushRing(e.clientX, e.clientY);
+  } else {
+    mosaic.blockPt = Math.max(3, Math.min(40, mosaic.blockPt + (e.deltaY < 0 ? 1 : -1)));
+    $('mbBlock').value = mosaic.blockPt;
+    $('mbBlockVal').textContent = String(mosaic.blockPt);
+    redrawMosaic();
+  }
 }, { passive: false });
-
 
 
 $('zoomLabel').textContent = '100%';

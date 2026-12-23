@@ -122,6 +122,7 @@
           <div class="objectLayer" id="objectLayer"></div>
           <canvas id="mosaicCanvas" hidden></canvas>
           <div id="brushRing" hidden></div>
+          <div id="mosaicRect" hidden></div>
         </div>
       </div>
     </div>
@@ -237,13 +238,24 @@
 
 <div class="dropzone" id="dropzone"><div>松开即可打开 PDF</div></div>
 <div class="toast" id="toast"></div>
-<div id="mosaicHint" hidden>
-  <b>马赛克</b>
-  <span>按住左键涂抹</span>
-  <i></i>
-  <span>滚轮调笔刷</span>
-  <i></i>
-  <span><kbd>Esc</kbd> 退出</span>
+<div id="mosaicBar" hidden>
+  <div class="mb-seg" id="mbTool">
+    <button data-tool="brush" class="on" title="涂抹：按住左键自由绘制">涂抹</button>
+    <button data-tool="rect" title="矩形：拖拽框选区域">矩形</button>
+  </div>
+  <span class="mb-sep"></span>
+  <label class="mb-ctl" id="mbSizeWrap">
+    <span>笔刷</span>
+    <input type="range" id="mbSize" min="12" max="240" step="2" value="46">
+    <output id="mbSizeVal">46</output>
+  </label>
+  <label class="mb-ctl">
+    <span>马赛克块</span>
+    <input type="range" id="mbBlock" min="3" max="40" step="1" value="8">
+    <output id="mbBlockVal">8</output>
+  </label>
+  <span class="mb-sep"></span>
+  <span class="mb-tip" id="mbTip">按住左键涂抹 · 滚轮调笔刷 · <kbd>Esc</kbd> 退出</span>
 </div>
 <div class="loading" id="loading" hidden>
   <div class="spinner"></div>
